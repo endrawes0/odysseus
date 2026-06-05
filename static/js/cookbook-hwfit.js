@@ -839,9 +839,67 @@ function _modeLabel(model) {
   return String(model?.run_mode || '').replace('_', '+');
 }
 
+function _pushStrength(strengths, label) {
+  if (!label || strengths.includes(label)) return;
+  strengths.push(label);
+}
+
+function _hwfitStrengths(model) {
+  const strengths = [];
+  const caps = Array.isArray(model?.capabilities) ? model.capabilities : [];
+  const catalogUse = String(model?.catalog_use_case || '');
+  const inferredUse = String(model?.use_case || '');
+  const pipeline = String(model?.pipeline_tag || '');
+  const name = String(model?.name || '');
+  const text = `${name} ${catalogUse} ${inferredUse} ${pipeline} ${caps.join(' ')}`.toLowerCase();
+
+  const capabilityLabels = {
+    'any-to-any': 'Multimodal',
+    'audio': 'Audio',
+    'chat': 'Chat',
+    'code': 'Coding',
+    'coding': 'Coding',
+    'feature-extraction': 'Embedding',
+    'function-calling': 'Tool use',
+    'image-editing': 'Image edit',
+    'image-text-to-text': 'Vision',
+    'inpainting': 'Inpaint',
+    'reasoning': 'Reasoning',
+    'sentence-similarity': 'Embedding',
+    'speech-to-text': 'Audio',
+    'text-generation': 'Chat',
+    'text-to-image': 'Image gen',
+    'text-to-speech': 'Audio',
+    'tool-use': 'Tool use',
+    'translation': 'Translation',
+    'vision': 'Vision',
+  };
+  for (const raw of [...caps, pipeline, inferredUse]) {
+    const key = String(raw || '').toLowerCase().replace(/_/g, '-');
+    _pushStrength(strengths, capabilityLabels[key]);
+  }
+
+  if (/\b(code|coder|coding|codestral|devstral|starcoder|deepseek-coder)\b/.test(text)) _pushStrength(strengths, 'Coding');
+  if (/\b(reason|reasoning|r1|qwq|thinking|chain-of-thought)\b/.test(text)) _pushStrength(strengths, 'Reasoning');
+  if (/\b(math|mathstral|olympiad)\b/.test(text)) _pushStrength(strengths, 'Math');
+  if (/\b(vision|multimodal|vlm|vl-|image-text|pixtral|llava|qwen2\.5-vl)\b/.test(text)) _pushStrength(strengths, 'Vision');
+  if (/\b(tool|function|xlam|function-calling)\b/.test(text)) _pushStrength(strengths, 'Tool use');
+  if (/\b(embed|embedding|bge|sentence-similarity|rag)\b/.test(text)) _pushStrength(strengths, 'Embedding');
+  if (/\b(audio|speech|whisper|transcri|asr|tts)\b/.test(text)) _pushStrength(strengths, 'Audio');
+  if (/\b(translate|translation)\b/.test(text)) _pushStrength(strengths, 'Translation');
+  if (model?.is_image_gen || /\b(text-to-image|image gen|image-generation)\b/.test(text)) _pushStrength(strengths, 'Image gen');
+  if (model?.is_moe || /\b(moe|mixture-of-experts)\b/.test(text)) _pushStrength(strengths, 'MoE');
+  if ((Number(model?.context_length) || Number(model?.context) || 0) >= 32768) _pushStrength(strengths, 'Long ctx');
+  if (!strengths.length && /\b(instruct|instruction|chat)\b/.test(text)) _pushStrength(strengths, 'Chat');
+  if (!strengths.length && /\b(general|text-generation)\b/.test(text)) _pushStrength(strengths, 'General');
+
+  return strengths.slice(0, 4);
+}
+
 export const _hwfitColumns = [
   { key: 'fit', label: 'Fit',    cls: 'hwfit-fit' },
   { key: null,    label: 'Model',  cls: 'hwfit-name' },
+  { key: null,    label: 'Strengths', cls: 'hwfit-c-strengths' },
   { key: 'params',label: 'Param', cls: 'hwfit-c-params' },
   { key: null,    label: 'Quant',  cls: 'hwfit-c-quant' },
   { key: 'vram',  label: 'VRAM',   cls: 'hwfit-c-vram' },
@@ -938,6 +996,12 @@ export function _hwfitRenderList(el, models) {
       }
     }
     html += `<span class="hwfit-col hwfit-name">${modelLogo(m.name)}${esc(_short)}${_quantSuffix}${moeBadge}${imgBadge}${dlDot}</span>`;
+    const strengths = _hwfitStrengths(m);
+    const strengthTitle = strengths.length ? strengths.join(' · ') : 'No strength metadata in catalog';
+    const strengthHtml = strengths.length
+      ? strengths.slice(0, 3).map(s => `<span class="hwfit-strength-chip">${esc(s)}</span>`).join('')
+      : '<span class="hwfit-strength-empty">Unknown</span>';
+    html += `<span class="hwfit-col hwfit-c-strengths" title="${esc(strengthTitle)}">${strengthHtml}</span>`;
     html += `<span class="hwfit-col hwfit-c-params">${esc(pcount)}</span>`;
     // Truncate the Quant cell to 9 chars + ellipsis so long tags like
     // "FP4-MoE-Mixed" don't push neighboring columns. Full tag stays in title.

@@ -1,7 +1,11 @@
 # routes/model_routes.py
 """Routes for model and provider management."""
 import os
+import platform
 import re
+import shutil
+import subprocess
+import threading
 import uuid
 import json
 import socket
@@ -16,6 +20,7 @@ from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
 from core.database import SessionLocal, ModelEndpoint, Session as DbSession
 from core.middleware import require_admin
+from core.platform_compat import detached_popen_kwargs
 from src.llm_core import _detect_provider, _host_match, ANTHROPIC_MODELS
 from src.tls_overrides import llm_verify
 from src.settings import load_settings as _load_settings, save_settings as _save_settings
@@ -850,6 +855,195 @@ def _visible_models(cached_models, hidden_models, pinned_models=None):
     return [m for m in merged if m not in hidden]
 
 
+_LOCAL_MODEL_SETUP_LOCK = threading.Lock()
+_LOCAL_MODEL_SETUP_JOBS: Dict[str, Dict[str, Any]] = {}
+_LOCAL_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
+
+
+def _ollama_base_url() -> str:
+    return "http://localhost:11434/v1"
+
+
+def _ollama_binary_candidates() -> list[str]:
+    found = shutil.which("ollama")
+    candidates = [found] if found else []
+    if os.name == "nt":
+        for env_name in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+            root = os.environ.get(env_name)
+            if root:
+                candidates.append(os.path.join(root, "Ollama", "ollama.exe"))
+                candidates.append(os.path.join(root, "Programs", "Ollama", "ollama.exe"))
+    return [p for p in candidates if p and os.path.exists(p)]
+
+
+def _ollama_binary() -> str | None:
+    candidates = _ollama_binary_candidates()
+    return candidates[0] if candidates else None
+
+
+def _append_setup_log(job: Dict[str, Any], message: str) -> None:
+    job.setdefault("log", []).append(message)
+    job["updated_at"] = datetime.utcnow().isoformat() + "Z"
+
+
+def _run_setup_command(job: Dict[str, Any], args: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
+    _append_setup_log(job, "$ " + " ".join(args))
+    kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": timeout}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(args, **kwargs)
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if out:
+        _append_setup_log(job, out[-1200:])
+    if err:
+        _append_setup_log(job, err[-1200:])
+    return proc
+
+
+def _install_ollama(job: Dict[str, Any]) -> str:
+    existing = _ollama_binary()
+    if existing:
+        _append_setup_log(job, f"Ollama found: {existing}")
+        return existing
+
+    if os.path.exists("/.dockerenv"):
+        raise RuntimeError("Automatic Ollama install is not supported inside Docker. Use Cookbook to host a model from Odysseus, or install Ollama on the host.")
+
+    system = platform.system().lower()
+    if system == "windows":
+        winget = shutil.which("winget")
+        if not winget:
+            raise RuntimeError("winget was not found. Install Ollama manually from https://ollama.com/download, then run setup again.")
+        proc = _run_setup_command(job, [
+            winget, "install", "--id", "Ollama.Ollama", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements",
+        ], timeout=900)
+        if proc.returncode != 0:
+            raise RuntimeError("winget could not install Ollama. See setup log for details.")
+    elif system == "darwin":
+        brew = shutil.which("brew")
+        if not brew:
+            raise RuntimeError("Homebrew was not found. Install Ollama from https://ollama.com/download, then run setup again.")
+        proc = _run_setup_command(job, [brew, "install", "ollama"], timeout=900)
+        if proc.returncode != 0:
+            raise RuntimeError("brew could not install Ollama. See setup log for details.")
+    elif system == "linux":
+        sh = shutil.which("sh")
+        curl = shutil.which("curl")
+        if not sh or not curl:
+            raise RuntimeError("sh and curl are required for automatic Ollama install on Linux.")
+        proc = _run_setup_command(job, [sh, "-c", "curl -fsSL https://ollama.com/install.sh | sh"], timeout=900)
+        if proc.returncode != 0:
+            raise RuntimeError("Ollama install script failed. See setup log for details.")
+    else:
+        raise RuntimeError(f"Automatic Ollama install is not supported on {platform.system() or 'this OS'}.")
+
+    installed = _ollama_binary()
+    if not installed:
+        raise RuntimeError("Ollama installer finished, but ollama was not found on PATH. Restart Odysseus or add Ollama to PATH, then run setup again.")
+    _append_setup_log(job, f"Ollama installed: {installed}")
+    return installed
+
+
+def _start_ollama_if_needed(job: Dict[str, Any], ollama: str) -> None:
+    ping = _ping_endpoint(_ollama_base_url(), timeout=1.5)
+    if ping.get("reachable"):
+        _append_setup_log(job, "Ollama server is already running.")
+        return
+    _append_setup_log(job, "Starting Ollama server.")
+    subprocess.Popen(
+        [ollama, "serve"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **detached_popen_kwargs(),
+    )
+    deadline = _time.time() + 20
+    while _time.time() < deadline:
+        if _ping_endpoint(_ollama_base_url(), timeout=1.5).get("reachable"):
+            _append_setup_log(job, "Ollama server is reachable.")
+            return
+        _time.sleep(1)
+    raise RuntimeError("Ollama was started, but the server did not become reachable on port 11434.")
+
+
+def _register_ollama_endpoint(model_ids: list[str]) -> str:
+    base_url = _ollama_base_url()
+    db = SessionLocal()
+    try:
+        existing = db.query(ModelEndpoint).filter(ModelEndpoint.base_url == base_url).first()
+        if existing:
+            existing.cached_models = json.dumps(model_ids) if model_ids else existing.cached_models
+            existing.endpoint_kind = "local"
+            existing.is_enabled = True
+            ep_id = existing.id
+        else:
+            ep_id = str(uuid.uuid4())[:8]
+            ep = ModelEndpoint(
+                id=ep_id,
+                name="Ollama",
+                base_url=base_url,
+                api_key=None,
+                is_enabled=True,
+                model_type="llm",
+                endpoint_kind="local",
+                cached_models=json.dumps(model_ids) if model_ids else None,
+            )
+            db.add(ep)
+        db.commit()
+
+        settings = _load_settings()
+        if model_ids and not settings.get("default_endpoint_id"):
+            from src.endpoint_resolver import _first_chat_model
+            settings["default_endpoint_id"] = ep_id
+            settings["default_model"] = _first_chat_model(model_ids) or model_ids[0]
+            _save_settings(settings)
+        return ep_id
+    finally:
+        db.close()
+
+
+def _run_local_model_setup_job(job_id: str, model: str, allow_install: bool) -> None:
+    job = _LOCAL_MODEL_SETUP_JOBS[job_id]
+    try:
+        job["status"] = "running"
+        job["phase"] = "install"
+        _append_setup_log(job, f"Preparing Ollama with starter model {model}.")
+        ollama = _ollama_binary()
+        if not ollama:
+            if not allow_install:
+                raise RuntimeError("Ollama is not installed. Re-run setup with install enabled.")
+            ollama = _install_ollama(job)
+        else:
+            _append_setup_log(job, f"Ollama found: {ollama}")
+
+        job["phase"] = "serve"
+        _start_ollama_if_needed(job, ollama)
+
+        job["phase"] = "pull"
+        proc = _run_setup_command(job, [ollama, "pull", model], timeout=3600)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ollama pull {model} failed.")
+
+        job["phase"] = "register"
+        models = _probe_endpoint(_ollama_base_url(), timeout=15)
+        if model not in models:
+            models = [model, *[m for m in models if m != model]]
+        ep_id = _register_ollama_endpoint(models)
+        job.update({
+            "status": "done",
+            "phase": "done",
+            "endpoint_id": ep_id,
+            "base_url": _ollama_base_url(),
+            "models": models,
+        })
+        _append_setup_log(job, "Local model setup complete.")
+    except Exception as exc:
+        job.update({"status": "error", "phase": "error", "error": str(exc)})
+        _append_setup_log(job, f"Error: {exc}")
+
+
 def setup_model_routes(model_discovery):
     router = APIRouter(prefix="/api")
 
@@ -1193,6 +1387,50 @@ def setup_model_routes(model_discovery):
         _local_probe_cache["data"] = results
         _local_probe_cache["time"] = now
         return results
+
+    @router.post("/model-endpoints/setup-local-model")
+    def setup_local_model(request: Request, request_body: dict = Body({})):
+        """Install/start Ollama, pull a starter model, and register the endpoint.
+
+        This is intentionally explicit and admin-only: probing /setup never
+        installs software. The browser must call this route from a setup action.
+        """
+        require_admin(request)
+        model = str((request_body or {}).get("model") or "llama3.2:3b").strip()
+        allow_install = bool((request_body or {}).get("allow_install", False))
+        if not _LOCAL_MODEL_ID_RE.match(model):
+            raise HTTPException(400, "Invalid model id")
+
+        with _LOCAL_MODEL_SETUP_LOCK:
+            for existing_id, existing in _LOCAL_MODEL_SETUP_JOBS.items():
+                if existing.get("status") in ("queued", "running"):
+                    return {"job_id": existing_id, **existing}
+            job_id = str(uuid.uuid4())[:8]
+            job = {
+                "job_id": job_id,
+                "status": "queued",
+                "phase": "queued",
+                "model": model,
+                "allow_install": allow_install,
+                "created_at": datetime.utcnow().isoformat() + "Z",
+                "updated_at": datetime.utcnow().isoformat() + "Z",
+                "log": [],
+            }
+            _LOCAL_MODEL_SETUP_JOBS[job_id] = job
+            threading.Thread(
+                target=_run_local_model_setup_job,
+                args=(job_id, model, allow_install),
+                daemon=True,
+            ).start()
+            return {"job_id": job_id, **job}
+
+    @router.get("/model-endpoints/setup-local-model/{job_id}")
+    def setup_local_model_status(job_id: str, request: Request):
+        require_admin(request)
+        job = _LOCAL_MODEL_SETUP_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "Setup job not found")
+        return {"job_id": job_id, **job}
 
     @router.get("/ping")
     def ping_endpoints(request: Request):

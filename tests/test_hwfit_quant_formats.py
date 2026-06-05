@@ -76,3 +76,23 @@ def test_selected_gguf_quant_is_strict_not_lower_quant_fallback():
 
     assert fit["quant"] == "Q8_0"
     assert fit["run_mode"] == "no_fit"
+
+
+def test_analyze_model_preserves_catalog_strength_metadata():
+    model = {
+        "name": "local/CodeReasoner-7B",
+        "provider": "local",
+        "parameter_count": "7B",
+        "parameters_raw": 7_000_000_000,
+        "quantization": "FP16",
+        "context_length": 32768,
+        "use_case": "Code generation and reasoning",
+        "capabilities": ["coding", "reasoning"],
+        "pipeline_tag": "text-generation",
+    }
+
+    fit = analyze_model(model, _dual_5060ti_system())
+
+    assert fit["catalog_use_case"] == "Code generation and reasoning"
+    assert fit["capabilities"] == ["coding", "reasoning"]
+    assert fit["pipeline_tag"] == "text-generation"

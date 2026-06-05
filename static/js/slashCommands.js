@@ -59,6 +59,9 @@ const SETUP_PROVIDER_HINT = SETUP_PROVIDER_NAMES.slice(0, -1).join(', ') + ', or
 const SETUP_LOCAL_ICON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:5px;"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>';
 const SETUP_API_ICON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:5px;"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
 const SETUP_SETTINGS_ICON = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+const SETUP_OLLAMA_URL = 'http://localhost:11434/v1';
+const SETUP_LM_STUDIO_URL = 'http://localhost:1234/v1';
+const SETUP_FIRST_MODEL = 'llama3.2:3b';
 
 function _setupProviderFromInput(input) {
   const raw = (input || '').trim().toLowerCase().replace(/\s+/g, '');
@@ -132,6 +135,173 @@ async function _showSetupRetryPrompt() {
   setupMode = 'endpoint-provider-first';
 }
 
+function _setupActionButton(action, label, extra = '') {
+  return '<button type="button" class="setup-action-btn" data-setup-action="' + action + '"' + extra + '>' + label + '</button>';
+}
+
+async function _testSetupEndpoint(baseUrl) {
+  const fd = new FormData();
+  fd.append('base_url', baseUrl);
+  fd.append('endpoint_kind', 'local');
+  fd.append('model_refresh_timeout', '3');
+  const res = await fetch(`${API_BASE}/api/model-endpoints/test`, {
+    method: 'POST',
+    body: fd,
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Endpoint test failed');
+  return data;
+}
+
+function _renderLocalModelSetupResult(result, errorText = '') {
+  const modelCount = Number(result?.count || 0);
+  const online = !!result?.online;
+  const error = errorText || result?.ping_error || '';
+  const installWin = 'winget install Ollama.Ollama';
+  const pull = 'ollama pull ' + SETUP_FIRST_MODEL;
+  const serve = 'ollama serve';
+  let body = '<div class="setup-guide-no-censor setup-local-guide">';
+  body += '<div class="setup-local-title">' + SETUP_LOCAL_ICON + 'First local model</div>';
+
+  if (online && modelCount > 0) {
+    body += '<div class="setup-local-card setup-local-ok">' +
+      '<strong>Ollama is running.</strong><br>' +
+      'Found ' + modelCount + ' local model' + (modelCount === 1 ? '' : 's') + ' at <code>' + SETUP_OLLAMA_URL + '</code>.' +
+      '<div class="setup-action-row">' +
+        _setupActionButton('connect-ollama', 'Connect Ollama') +
+        _setupActionButton('open-cookbook', 'Open Cookbook') +
+      '</div>' +
+    '</div>';
+  } else if (online) {
+    body += '<div class="setup-local-card setup-local-warn">' +
+      '<strong>Ollama is running, but it has no chat models yet.</strong><br>' +
+      'Pull a small starter model, then re-check.' +
+      '<pre><code class="setup-clickable-code">' + pull + '</code></pre>' +
+      '<div class="setup-action-row">' +
+        _setupActionButton('install-ollama-model', 'Pull starter model') +
+        _setupActionButton('check-ollama', 'Re-check Ollama') +
+        _setupActionButton('open-cookbook', 'Use Cookbook instead') +
+      '</div>' +
+    '</div>';
+  } else {
+    body += '<div class="setup-local-card setup-local-warn">' +
+      '<strong>No local Ollama server answered at <code>' + SETUP_OLLAMA_URL + '</code>.</strong>' +
+      (error ? '<br><span class="setup-local-muted">Last check: ' + uiModule.esc(error) + '</span>' : '') +
+      '<div class="setup-local-steps">' +
+        '<div><span class="setup-step-num">1</span>Install Ollama</div>' +
+        '<pre><code class="setup-clickable-code">' + installWin + '</code></pre>' +
+        '<div><span class="setup-step-num">2</span>Pull a starter model</div>' +
+        '<pre><code class="setup-clickable-code">' + pull + '</code></pre>' +
+        '<div><span class="setup-step-num">3</span>If Ollama is not already running, start it</div>' +
+        '<pre><code class="setup-clickable-code">' + serve + '</code></pre>' +
+      '</div>' +
+      '<div class="setup-action-row">' +
+        _setupActionButton('install-ollama-model', 'Install Ollama + model') +
+        _setupActionButton('check-ollama', 'I started Ollama') +
+        _setupActionButton('open-cookbook', 'Host through Cookbook') +
+      '</div>' +
+    '</div>';
+  }
+
+  body += '<div class="setup-local-card">' +
+    '<strong>Already using another local server?</strong><br>' +
+    'Paste its OpenAI-compatible URL, or use a common default:' +
+    '<div class="setup-action-row">' +
+      _setupActionButton('fill-ollama-url', 'Ollama URL') +
+      _setupActionButton('fill-lmstudio-url', 'LM Studio URL') +
+    '</div>' +
+  '</div>';
+  body += '</div>';
+  return slashReply(body);
+}
+
+async function _showLocalModelSetupGuide() {
+  setupMode = 'endpoint-provider-first';
+  const checking = slashReply(
+    '<div class="setup-guide-no-censor setup-local-guide">' +
+      '<div class="setup-local-title">' + SETUP_LOCAL_ICON + 'First local model</div>' +
+      '<div class="setup-local-card">Checking <code>' + SETUP_OLLAMA_URL + '</code>...</div>' +
+    '</div>'
+  );
+  try {
+    const result = await _testSetupEndpoint(SETUP_OLLAMA_URL);
+    checking.el.remove();
+    _renderLocalModelSetupResult(result);
+  } catch (err) {
+    checking.el.remove();
+    _renderLocalModelSetupResult({ online: false, count: 0 }, err?.message || '');
+  }
+  _runSetupEndpointSpotlight();
+  return true;
+}
+
+async function _startLocalModelInstall() {
+  setupMode = false;
+  const status = slashReply(
+    '<div class="setup-guide-no-censor setup-local-guide">' +
+      '<div class="setup-local-title">' + SETUP_LOCAL_ICON + 'Installing first local model</div>' +
+      '<div class="setup-local-card">Starting Ollama setup...</div>' +
+    '</div>'
+  );
+  const render = (job) => {
+    const lines = Array.isArray(job.log) ? job.log.slice(-6) : [];
+    const log = lines.length
+      ? '<pre style="max-height:150px;overflow:auto;"><code>' + uiModule.esc(lines.join('\n')) + '</code></pre>'
+      : '';
+    status.body.innerHTML =
+      '<div class="setup-guide-no-censor setup-local-guide">' +
+        '<div class="setup-local-title">' + SETUP_LOCAL_ICON + 'Installing first local model</div>' +
+        '<div class="setup-local-card ' + (job.status === 'error' ? 'setup-local-warn' : '') + '">' +
+          '<strong>Status:</strong> ' + uiModule.esc(job.status || 'running') +
+          ' <span class="setup-local-muted">(' + uiModule.esc(job.phase || 'setup') + ')</span>' +
+          (job.error ? '<br><span class="setup-local-muted">' + uiModule.esc(job.error) + '</span>' : '') +
+          log +
+        '</div>' +
+      '</div>';
+    uiModule.scrollHistory();
+  };
+
+  try {
+    const res = await fetch(`${API_BASE}/api/model-endpoints/setup-local-model`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: SETUP_FIRST_MODEL, allow_install: true }),
+    });
+    const first = await res.json();
+    if (!res.ok) throw new Error(first.detail || 'Could not start local model setup');
+    render(first);
+    const jobId = first.job_id;
+    for (;;) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const poll = await fetch(`${API_BASE}/api/model-endpoints/setup-local-model/${encodeURIComponent(jobId)}`, {
+        credentials: 'same-origin',
+      });
+      const job = await poll.json();
+      render(job);
+      if (job.status === 'done') {
+        if (modelsModule) await modelsModule.refreshModels(true);
+        const model = (job.models && job.models[0]) || SETUP_FIRST_MODEL;
+        await typewriterReply('Local model is ready. Starting a chat...');
+        if (sessionModule) await sessionModule.createDirectChat(job.base_url || SETUP_OLLAMA_URL, model, job.endpoint_id || '');
+        return;
+      }
+      if (job.status === 'error') {
+        await typewriterReply('Local model setup failed. You can open Cookbook, or install Ollama manually and run /setup local again.');
+        return;
+      }
+    }
+  } catch (err) {
+    status.body.innerHTML =
+      '<div class="setup-guide-no-censor setup-local-guide">' +
+        '<div class="setup-local-title">' + SETUP_LOCAL_ICON + 'Installing first local model</div>' +
+        '<div class="setup-local-card setup-local-warn">' + uiModule.esc(err?.message || 'Setup failed') + '</div>' +
+      '</div>';
+    await typewriterReply('Could not start local model setup.');
+  }
+}
+
 function _showSetupUserBubble(input, isUrl) {
   const masked = isUrl ? input : maskKey(input);
   _addMessage('user', masked);
@@ -165,7 +335,12 @@ function _showSetupEndpointChoices() {
       '</div>' +
       '<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:color-mix(in srgb,var(--bg) 88%,var(--fg) 12%);">' +
         '<div style="font-weight:700;margin-bottom:6px;">' + SETUP_LOCAL_ICON + 'Local setup</div>' +
-        '<div>Paste endpoint URL in chat (example):</div>' +
+        '<div>Set up a first local model with Ollama or Cookbook, or paste an endpoint URL.</div>' +
+        '<div class="setup-action-row">' +
+          _setupActionButton('check-ollama', 'Set up Ollama') +
+          _setupActionButton('open-cookbook', 'Host through Cookbook') +
+        '</div>' +
+        '<div>Endpoint URL examples:</div>' +
         '<pre style="margin:4px 0 0;"><code class="setup-clickable-code" style="cursor:pointer;text-decoration:underline;" title="Click to fill in chat">http://localhost:11434/v1</code></pre>' +
         '<div style="margin-top:4px;">or</div>' +
         '<pre style="margin:2px 0 0;"><code class="setup-clickable-code" style="cursor:pointer;text-decoration:underline;" title="Click to fill in chat">http://llm-host.local:8000/v1</code></pre>' +
@@ -184,9 +359,17 @@ function _showSetupEndpointChoicesStreamed(options = {}) {
   const blocks = [
     options.simple
       ? { kind: 'p', text: 'Paste in chat below either' }
-      : { kind: 'p', html: '<strong>Quick start:</strong> add your first AI endpoint by pasting it in chat.' },
+      : { kind: 'p', html: '<strong>Quick start:</strong> set up a local model or add an API endpoint.' },
     { kind: 'heading', html: SETUP_LOCAL_ICON + 'Local setup' },
-    { kind: 'p', text: 'Paste endpoint URL in chat (example):' },
+    {
+      kind: 'p',
+      html: 'Start with Ollama, host/download through Cookbook, or paste an existing endpoint URL.' +
+        '<div class="setup-action-row">' +
+          _setupActionButton('check-ollama', 'Set up Ollama') +
+          _setupActionButton('open-cookbook', 'Host through Cookbook') +
+        '</div>',
+    },
+    { kind: 'p', text: 'Endpoint URL examples:' },
     {
       kind: 'code',
       text: 'http://localhost:11434/v1',
@@ -4753,15 +4936,14 @@ async function _cmdSetup(args, ctx) {
     }
     return true;
   }
-  if (topic === 'local') {
+  if (topic === 'local' || topic === 'ollama-local' || topic === 'local-ollama') {
     _clearSetupGuideMessages();
     const rawUrl = topicArgs.join(' ').trim();
     if (rawUrl) {
       const normalized = _normalizeSetupBaseUrl(rawUrl);
       await connectDetectedSetupEndpoint({ base_url: normalized, api_key: '', name: 'Local' });
     } else {
-      setupMode = 'endpoint-provider-first';
-      await _setupReply('Paste your local endpoint URL, for example http://100.x.x.x:11434/v1.');
+      return _showLocalModelSetupGuide();
     }
     return true;
   }
@@ -6052,6 +6234,42 @@ export function initSlashCommands(deps) {
         messageInput.setSelectionRange(text.length, text.length);
       }
       return;
+    }
+
+    const actionEl = e.target.closest('[data-setup-action]');
+    if (actionEl) {
+      e.preventDefault();
+      const action = actionEl.dataset.setupAction || '';
+      if (action === 'check-ollama') {
+        _showLocalModelSetupGuide();
+        return;
+      }
+      if (action === 'connect-ollama') {
+        connectDetectedSetupEndpoint({ base_url: SETUP_OLLAMA_URL, api_key: '', name: 'Ollama' });
+        return;
+      }
+      if (action === 'install-ollama-model') {
+        _startLocalModelInstall();
+        return;
+      }
+      if (action === 'open-cookbook') {
+        if (cookbookModule && typeof cookbookModule.open === 'function') {
+          cookbookModule.open({ tab: 'Download', usecase: 'first local chat model' });
+        } else {
+          document.getElementById('tool-cookbook-btn')?.click();
+        }
+        return;
+      }
+      if (action === 'fill-ollama-url' || action === 'fill-lmstudio-url') {
+        const text = action === 'fill-ollama-url' ? SETUP_OLLAMA_URL : SETUP_LM_STUDIO_URL;
+        const messageInput = document.getElementById('message');
+        if (messageInput) {
+          messageInput.value = text;
+          messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+          messageInput.focus();
+          messageInput.setSelectionRange(text.length, text.length);
+        }
+      }
     }
   });
 }
